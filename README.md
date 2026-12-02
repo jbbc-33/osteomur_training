@@ -94,7 +94,7 @@ Si en producción ves `[mailer] No se pudo enviar el correo ... Brevo 401`, la c
 ## Funcionalidades implementadas
 
 ### Vista del Cliente (4 secciones)
-- **Sesiones disponibles**: muestra solo la **semana actual y la siguiente**. Cada sesión cuesta el **coste global configurable** (1 crédito por defecto). Incluye tarjeta de "próxima clase reservada", aforo en tiempo real ("Quedan 2/4 plazas"), temática y ejercicios de la clase, y botones [Reservar Plaza] / [Cancelar Reserva] con devolución de crédito si se cancela con **≥2 horas** de antelación.
+- **Sesiones disponibles**: muestra solo la **semana actual y la siguiente**. Cada sesión cuesta el **coste global configurable** (1 crédito por defecto). Incluye tarjeta de "próxima clase reservada", aforo en tiempo real ("Quedan 2/4 plazas"), temática y ejercicios de la clase, y botones [Reservar Plaza] / [Cancelar Reserva] con devolución de crédito si se cancela con la antelación configurada (**6 horas** por defecto, ajustable en Sesiones).
 - **Nutrición**: plan semanal del entrenador con las comidas de los 7 días (tipo de comida, plato, descripción, receta desplegable y macros: kcal, proteínas, hidratos y grasas), con totales diarios.
 - **Ejercicios**: biblioteca con filtro por categoría, claves de técnica y vídeos de YouTube.
 - **Progreso**: plan de entrenamiento personalizado por días + gráficas (peso, % grasa, músculo) e **informes descargables** (Imprimir / Guardar como PDF).
@@ -124,7 +124,7 @@ Si en producción ves `[mailer] No se pudo enviar el correo ... Brevo 401`, la c
 | Variable | Valor por defecto | Descripción |
 |---|---|---|
 | `PORT` | `3000` | Puerto del servidor |
-| `CANCEL_WINDOW_HOURS` | `2` | Límite de cancelación antes de la clase |
+| `CANCEL_WINDOW_HOURS` | `6` | Antelación mínima para cancelar (valor inicial; se ajusta desde el panel del entrenador → Sesiones) |
 | `MAIL_PROVIDER` | `gmail` | `gmail` (SMTP) o `brevo` (API HTTPS; necesario en Railway Hobby) |
 | `GMAIL_USER` | — | Cuenta Gmail para correos de recuperación, seguridad y avisos/alertas |
 | `GMAIL_APP_PASSWORD` | — | Contraseña de aplicación de Gmail |

@@ -86,7 +86,7 @@ async function main() {
   const fifth = await req('POST', '/bookings', { slot_id: fullNow.id }, martaToken);
   assert(fifth.status === (fullNow.has_passed ? 400 : 409), `5ª persona bloqueada técnicamente (${fifth.status})`);
 
-  // reservar en una franja libre de la SEMANA QUE VIENE (siempre >24h, fuera de
+  // reservar en una franja libre de la SEMANA QUE VIENE (siempre >6h, fuera de
   // la ventana de cancelación) para que la devolución sea posible.
   const [wy, wm, wd] = week.body.week_start.split('-').map(Number);
   const nd = new Date(wy, wm - 1, wd + 7);
@@ -119,6 +119,8 @@ async function main() {
     && /crédito/i.test(clientBookingMail.text)
     && /no tienes que confirmar/i.test(clientBookingMail.text),
   'La confirmación al cliente incluye fecha, hora, crédito y aviso de que no requiere acción');
+  assert(/con al menos 6 horas de antelación/i.test(clientBookingMail.text),
+  'La confirmación al cliente usa la antelación configurada (6 h)');
   assert(!/reserva\s*#\d+/i.test(clientBookingMail.text)
     && !(clientBookingMail.html && /reserva\s*#\d+/i.test(clientBookingMail.html)),
   'La confirmación al cliente no muestra el número de reserva');
@@ -586,6 +588,7 @@ async function main() {
   // sesiones disponibles (solo 2 semanas) para el cliente
   const sessions = await req('GET', '/sessions', null, token);
   assert(sessions.status === 200 && sessions.body.weeks.length === 2 && sessions.body.session_cost === 1, `Sesiones: 2 semanas, coste 1 crédito (${sessions.body.weeks.length})`);
+  assert(sessions.body.cancel_window_hours === 6, `Antelación de cancelación por defecto: 6 h (${sessions.body.cancel_window_hours})`);
   const sessNextWeek = sessions.body.weeks[1].days[6].slots.find((s) => !s.is_full && !s.has_passed);
   assert(sessNextWeek && typeof sessNextWeek.theme !== 'undefined' && Array.isArray(sessNextWeek.exercises), 'Sesión expone temática y ejercicios');
 
@@ -596,6 +599,28 @@ async function main() {
   assert(weekCost.body.session_cost === 2, 'El coste global se refleja en el calendario');
   const settingsRestore = await req('PUT', '/trainer/settings', { session_cost_credits: 1 }, tToken);
   assert(settingsRestore.status === 200, 'Restaurar coste por sesión a 1 crédito');
+
+  // antelación de cancelación configurable desde el panel del entrenador
+  const cwSet = await req('PUT', '/trainer/settings', { cancel_window_hours: 6 }, tToken);
+  assert(cwSet.status === 200 && cwSet.body.settings.cancel_window_hours === '6', 'Cambiar antelación de cancelación a 6 horas');
+  const cwWeek = await req('GET', '/week', null, token);
+  assert(cwWeek.body.cancel_window_hours === 6, 'La antelación configurada se refleja en el calendario');
+  const cwBad = await req('PUT', '/trainer/settings', { cancel_window_hours: -1 }, tToken);
+  assert(cwBad.status === 400, 'Antelación de cancelación negativa rechazada');
+
+  // con una ventana enorme, una reserva futura no se puede cancelar
+  const cwBig = await req('PUT', '/trainer/settings', { cancel_window_hours: 720 }, tToken);
+  assert(cwBig.status === 200, 'Configurar antelación amplia para la prueba');
+  const cwSlot = sessions.body.weeks[1].days.flatMap((d) => d.slots)
+    .find((s) => !s.is_full && !s.has_passed && s.kind !== 'dirigida');
+  assert(cwSlot, 'Hay una franja libre no dirigida para probar el límite');
+  const cwBook = await req('POST', '/bookings', { slot_id: cwSlot.id }, token);
+  assert(cwBook.status === 201, `Reserva creada para probar el límite (${cwBook.status})`);
+  const cwBlocked = await req('POST', `/bookings/${cwBook.body.booking_id}/cancel`, {}, token);
+  assert(cwBlocked.status === 400, 'No se puede cancelar dentro de la antelación configurada');
+  await req('PUT', '/trainer/settings', { cancel_window_hours: 6 }, tToken);
+  const cwAllowed = await req('POST', `/bookings/${cwBook.body.booking_id}/cancel`, {}, token);
+  assert(cwAllowed.status === 200, 'Con 6 h configuradas la reserva futura se puede cancelar');
 
   // CRUD de bonos configurables
   const bonoNew = await req('POST', '/trainer/bono-plans', { name: 'Bono 20 sesiones', price_eur: 290, credits: 20, days_valid: 45 }, tToken);

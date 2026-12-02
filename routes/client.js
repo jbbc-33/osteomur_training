@@ -4,7 +4,7 @@ const express = require('express');
 const { db, toDateStr, startOfWeek, addDays, ensureWeekSlots, slotStartDateTime } = require('../db/db');
 const { requireAuth, publicUser } = require('../middleware/auth');
 const { lazyExpireUserCredits, getWallets } = require('../services/business');
-const { ApiError, createBooking, cancelBooking, CANCEL_WINDOW_HOURS, CANCEL_WINDOW_MS, getSessionCost } = require('../services/business');
+const { ApiError, createBooking, cancelBooking, getCancelWindowHours, getCancelWindowMs, getSessionCost } = require('../services/business');
 const { notificationKind } = require('../services/notifications');
 const { listTags, listExercisesWithTags } = require('../services/exercises');
 const { text, optionalText, int, avatarPhoto } = require('../middleware/validate');
@@ -133,7 +133,7 @@ function buildWeek(weekStart, userId) {
         remaining: Math.max(0, remaining),
         is_full: cancelled || remaining <= 0,
         has_passed: start.getTime() <= Date.now(),
-        cancelable: !cancelled && start.getTime() - Date.now() >= CANCEL_WINDOW_MS,
+        cancelable: !cancelled && start.getTime() - Date.now() >= getCancelWindowMs(),
         my_booking_id: mine ? mine.id : null,
         my_status: mine ? mine.status : null,
       };
@@ -150,7 +150,7 @@ router.get('/week', (req, res, next) => {
     const base = startParam ? new Date(startParam + 'T00:00:00') : new Date();
     const weekStart = startOfWeek(base);
     const data = buildWeek(weekStart, req.userId);
-    res.json({ ...data, cancel_window_hours: CANCEL_WINDOW_HOURS, session_cost: getSessionCost() });
+    res.json({ ...data, cancel_window_hours: getCancelWindowHours(), session_cost: getSessionCost() });
   } catch (e) { next(e); }
 });
 
@@ -163,7 +163,7 @@ router.get('/sessions', (req, res, next) => {
     const week2 = buildWeek(addDays(startOfWeek(today), 7), req.userId);
     res.json({
       weeks: [week1, week2],
-      cancel_window_hours: CANCEL_WINDOW_HOURS,
+      cancel_window_hours: getCancelWindowHours(),
       session_cost: getSessionCost(),
       today: toDateStr(today),
     });

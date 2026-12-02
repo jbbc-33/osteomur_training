@@ -343,6 +343,11 @@ async function sendBookingConfirmationEmail(client, booking, link = clientLink()
   const credits = Number(booking.creditsUsed) > 0
     ? ` Se ha descontado ${Number(booking.creditsUsed)} ${Number(booking.creditsUsed) === 1 ? 'crédito' : 'créditos'} de tu saldo.`
     : '';
+  // Antelación configurable por el entrenador; se refleja en el propio correo.
+  const cancelHours = Number(booking.cancelWindowHours);
+  const cancelAdvice = Number.isFinite(cancelHours) && cancelHours > 0
+    ? `con al menos ${cancelHours} ${cancelHours === 1 ? 'hora' : 'horas'} de antelación`
+    : 'cuando lo necesites';
 
   const text = [
     `Hola ${name},`,
@@ -355,7 +360,7 @@ async function sendBookingConfirmationEmail(client, booking, link = clientLink()
     `Temática: ${theme}${credits}`,
     '',
     ...(link ? ['Puedes verla en la app:', link, ''] : []),
-    'Si no puedes asistir, cancela la reserva desde la app con al menos 2 horas de antelación para recuperar el crédito.',
+    `Si no puedes asistir, cancela la reserva desde la app ${cancelAdvice} para recuperar el crédito.`,
   ].join('\n');
 
   const html = layout('Reserva confirmada', `
@@ -371,7 +376,7 @@ async function sendBookingConfirmationEmail(client, booking, link = clientLink()
     ${link ? `<p style="margin:22px 0;">
       <a href="${escapeHtml(link)}" style="display:inline-block;background:#063DA8;color:#fff;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:10px;">Ver mis reservas</a>
     </p>` : ''}
-    <p style="font-size:12px;color:#64748b;">Si no puedes asistir, cancela desde la app con al menos 2 horas de antelación para recuperar el crédito.</p>
+    <p style="font-size:12px;color:#64748b;">Si no puedes asistir, cancela desde la app ${escapeHtml(cancelAdvice)} para recuperar el crédito.</p>
   `);
 
   return sendMail({ to: client.email, subject: `Reserva confirmada: ${when} · OSTEOMUR Training`, text, html });

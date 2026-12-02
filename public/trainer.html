@@ -31,6 +31,17 @@
         <button class="active" data-tab="attendance">Asistencia del día</button>
         <button data-tab="plan">Plantilla y calendario</button>
       </div>
+
+      <div class="card" id="cancel-window-card">
+        <h3>Antelación para cancelar</h3>
+        <p class="small muted">Tiempo mínimo antes del inicio para que el cliente pueda cancelar y recuperar el crédito. Si cancela más tarde, el crédito queda consumido.</p>
+        <div class="apply-row" style="margin-top:10px;">
+          <input id="cancel-window-hours" type="number" min="0" step="1" value="6" style="max-width:120px;" aria-label="Horas de antelación para cancelar">
+          <span class="small muted">horas antes del inicio</span>
+          <button class="btn btn-primary" id="btn-save-cancel-window">Confirmar</button>
+        </div>
+      </div>
+
       <div id="sessions-area"></div>
     </section>
 

@@ -1030,6 +1030,10 @@ router.put('/settings', (req, res, next) => {
       const v = Number(patch.session_cost_credits);
       if (!Number.isInteger(v) || v < 1) throw new ApiError(400, 'El coste por sesión debe ser un entero ≥ 1');
     }
+    if (patch.cancel_window_hours !== undefined) {
+      const v = Number(patch.cancel_window_hours);
+      if (!Number.isInteger(v) || v < 0) throw new ApiError(400, 'La antelación de cancelación debe ser un número entero de horas ≥ 0');
+    }
     const settings = updateSettings(patch);
     res.json({ ok: true, settings });
   } catch (e) { next(e); }

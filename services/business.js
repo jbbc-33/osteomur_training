@@ -5,12 +5,18 @@ const { broadcast, broadcastToUser } = require('./events');
 const { notifyAdminsNewBooking } = require('./notifications');
 const mailer = require('./mailer');
 
-const CANCEL_WINDOW_HOURS = Number(process.env.CANCEL_WINDOW_HOURS || 24);
-const CANCEL_WINDOW_MS = CANCEL_WINDOW_HOURS * 3600 * 1000;
+// Antelación mínima (horas) para que el cliente pueda cancelar y recuperar el
+// crédito. Se configura desde el panel del entrenador; la variable de entorno
+// solo define el valor inicial por defecto (6 h si no se indica nada).
+const ENV_CANCEL_WINDOW_HOURS = Number(process.env.CANCEL_WINDOW_HOURS);
+const DEFAULT_CANCEL_WINDOW_HOURS = Number.isFinite(ENV_CANCEL_WINDOW_HOURS) && ENV_CANCEL_WINDOW_HOURS >= 0
+  ? ENV_CANCEL_WINDOW_HOURS
+  : 6;
 
 const DEFAULT_SETTINGS = {
   session_cost_credits: '1',
   currency: '€',
+  cancel_window_hours: String(DEFAULT_CANCEL_WINDOW_HOURS),
 };
 
 // Ajustes de negocio configurables desde el panel del entrenador (app_settings).
@@ -25,6 +31,16 @@ function getSettings() {
 function getSessionCost() {
   const v = Number(getSettings().session_cost_credits);
   return Number.isFinite(v) && v > 0 ? v : 1;
+}
+
+// Horas de antelación para cancelar (configuración global, 6 por defecto).
+function getCancelWindowHours() {
+  const v = Number(getSettings().cancel_window_hours);
+  return Number.isFinite(v) && v >= 0 ? v : DEFAULT_CANCEL_WINDOW_HOURS;
+}
+
+function getCancelWindowMs() {
+  return getCancelWindowHours() * 3600 * 1000;
 }
 
 function updateSettings(patch = {}) {
@@ -276,6 +292,7 @@ function createBooking(slotId, userId) {
       theme: slot.theme,
       kind: slot.kind,
       creditsUsed: cost,
+      cancelWindowHours: getCancelWindowHours(),
     };
     Promise.resolve(mailer.sendBookingConfirmationEmail(user, booking)).catch((e) => {
       console.warn('[mailer] No se pudo confirmar la reserva al cliente:', e.message);
@@ -288,7 +305,7 @@ function createBooking(slotId, userId) {
   }
 }
 
-// Cancelar reserva con devolución de crédito y límite configurable (2h por defecto).
+// Cancelar reserva con devolución de crédito y límite configurable (6h por defecto).
 // Si el bono que respaldaba la reserva ya había caducado, esos créditos "en uso"
 // no se devuelven (regla de caducidad). Devuelve { refunded, skipped }.
 function cancelBooking(bookingId, userId) {
@@ -302,10 +319,11 @@ function cancelBooking(bookingId, userId) {
 
     const start = slotStartDateTime({ date: b.date, start_time: b.start_time });
     const remaining = start.getTime() - Date.now();
-    if (remaining < CANCEL_WINDOW_MS) {
+    const cancelWindowHours = getCancelWindowHours();
+    if (remaining < getCancelWindowMs()) {
       throw new ApiError(
         400,
-        `No puedes cancelar: la clase empieza en menos de ${CANCEL_WINDOW_HOURS} horas (el crédito queda consumido).`
+        `No puedes cancelar: la clase empieza en menos de ${cancelWindowHours} horas (el crédito queda consumido).`
       );
     }
 
@@ -492,4 +510,4 @@ function deleteClientPermanently(userId) {
   }
 }
 
-module.exports = { ApiError, lazyExpireUserCredits, sweepExpiredWallets, getWallets, getSettings, getSessionCost, updateSettings, assignPackage, adjustCredits, createBooking, cancelBooking, cancelSlot, deactivateClient, deleteClientPermanently, CANCEL_WINDOW_HOURS, CANCEL_WINDOW_MS };
+module.exports = { ApiError, lazyExpireUserCredits, sweepExpiredWallets, getWallets, getSettings, getSessionCost, getCancelWindowHours, getCancelWindowMs, updateSettings, assignPackage, adjustCredits, createBooking, cancelBooking, cancelSlot, deactivateClient, deleteClientPermanently };

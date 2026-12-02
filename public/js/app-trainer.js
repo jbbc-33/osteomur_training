@@ -30,7 +30,7 @@ function goT(view) {
   document.querySelectorAll('.trainer-shell .view').forEach((v) => v.classList.remove('active'));
   $('tview-' + view).classList.add('active');
   document.querySelectorAll('#trainer-nav .nav-item').forEach((n) => n.classList.toggle('active', n.dataset.tview === view));
-  if (view === 'sessions') loadSessions();
+  if (view === 'sessions') { loadSessions(); loadCancelWindowSetting(); }
   if (view === 'clients') loadClientsView();
   if (view === 'exercises') loadLibrary();
   if (view === 'bonos') loadBonos();
@@ -45,6 +45,26 @@ function startDayRefresh() {
   T.refreshTimer = setInterval(() => { if (document.visibilityState === 'visible' && T.sessionsTab === 'attendance') loadDayList(true); }, 15000);
 }
 function stopDayRefresh() { if (T.refreshTimer) { clearInterval(T.refreshTimer); T.refreshTimer = null; } }
+
+// ---------- Antelación de cancelación (configurable por el entrenador) ----------
+async function loadCancelWindowSetting() {
+  try {
+    const d = await API.get('/trainer/settings');
+    T.settings = d.settings;
+    const inp = $('cancel-window-hours');
+    if (inp) inp.value = d.settings.cancel_window_hours;
+  } catch (e) { /* el ajuste no debe bloquear la vista de sesiones */ }
+}
+$('btn-save-cancel-window').addEventListener('click', async () => {
+  const v = Number($('cancel-window-hours').value);
+  if (!Number.isInteger(v) || v < 0) return toast('Indica un número entero de horas (0 o más)', 'err');
+  try {
+    const d = await API.put('/trainer/settings', { cancel_window_hours: v });
+    T.settings = d.settings;
+    $('cancel-window-hours').value = d.settings.cancel_window_hours;
+    toast('Antelación de cancelación actualizada');
+  } catch (e) { toast(e.message, 'err'); }
+});
 
 function fmtExercises(ex) {
   try {
