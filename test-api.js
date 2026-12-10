@@ -687,6 +687,150 @@ async function main() {
   // La baja invalidó el token original (token_version): se usa el de este login.
   const carlosTokenAfterReact = relogin2.body.token;
 
+  console.log('\n== FICHA CLIENTE: ASIGNAR / CANCELAR SESIONES CON CRÉDITOS ==');
+  const addAsgCredits = await req('POST', '/trainer/credits', { user_id: carlos.id, amount: 5, reason: 'Preparar pruebas de asignación' }, tToken);
+  assert(addAsgCredits.status === 200, 'Créditos preparados para probar la asignación de sesiones');
+
+  const dateFromNow = (days) => {
+    const d = new Date();
+    d.setDate(d.getDate() + days);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const mkTestSlot = (date, start_time, extra = {}) =>
+    req('POST', '/trainer/slots', { date, start_time, capacity: 4, ...extra }, tToken);
+  const asgDate1 = dateFromNow(8);
+  const asgDate2 = dateFromNow(9);
+  const asgMonth = asgDate1.slice(0, 7);
+
+  const asgSlot1 = await mkTestSlot(asgDate1, '23:07');
+  const asgSlot2 = await mkTestSlot(asgDate2, '23:07');
+  const asgSlotOther = await mkTestSlot(asgDate1, '23:17', { kind: 'dirigida', targeted_to: [pedro.id] });
+  const asgSlotCarlos = await mkTestSlot(asgDate1, '23:27', { kind: 'dirigida', targeted_to: [carlos.id] });
+  const asgSlotFull = await mkTestSlot(asgDate1, '23:37', { capacity: 1 });
+  assert([asgSlot1, asgSlot2, asgSlotOther, asgSlotCarlos, asgSlotFull].every((r) => r.status === 201),
+    'Sesiones de prueba creadas para la ficha del cliente');
+
+  // Reserva pasada del cliente: no debe aparecer en el listado de pendientes.
+  const pastSlot = testDb.prepare(
+    `INSERT INTO slots (date, start_time, end_time, capacity, status, credit_cost)
+     VALUES (date('now','localtime','-2 day'), '23:47', '00:47', 4, 'open', 1)`
+  ).run();
+  const pastBooking = testDb.prepare(
+    "INSERT INTO bookings (slot_id, user_id, status, credit_used) VALUES (?,?,'booked',1)"
+  ).run(Number(pastSlot.lastInsertRowid), carlos.id);
+
+  const assign1 = await req('POST', `/trainer/client/${carlos.id}/sessions`, { slot_id: asgSlot1.body.slot.id }, tToken);
+  assert(assign1.status === 201 && assign1.body.credits_used === 1,
+    `Asignar sesión descuenta un crédito (${assign1.status})`);
+  const listAfterAssign = await req('GET', `/trainer/client/${carlos.id}/sessions`, null, tToken);
+  assert(listAfterAssign.status === 200
+    && listAfterAssign.body.sessions.some((s) => s.booking_id === assign1.body.booking_id),
+  'El listado incluye la sesión recién asignada');
+  assert(!listAfterAssign.body.sessions.some((s) => s.booking_id === Number(pastBooking.lastInsertRowid)),
+    'El listado no incluye sesiones pasadas');
+  const listDates = listAfterAssign.body.sessions.map((s) => `${s.date} ${s.start_time}`);
+  assert(JSON.stringify(listDates) === JSON.stringify([...listDates].sort()),
+    'Las sesiones pendientes se ordenan de la más cercana a la más lejana');
+  const carlosMyBookings = await req('GET', '/my-bookings', null, carlosTokenAfterReact);
+  assert(carlosMyBookings.body.bookings.some((b) => b.id === assign1.body.booking_id && b.status === 'booked'),
+    'La asignación queda como una reserva normal del cliente');
+
+  const available = await req('GET', `/trainer/client/${carlos.id}/available?month=${asgMonth}`, null, tToken);
+  assert(available.status === 200, `Calendario de sesiones disponibles (${available.status})`);
+  const availDay = (available.body.days || []).find((d) => d.date === asgDate1);
+  const availIds = availDay ? availDay.slots.map((s) => s.id) : [];
+  assert(availIds.includes(asgSlotCarlos.body.slot.id), 'El calendario muestra las dirigidas al propio cliente');
+  assert(!availIds.includes(asgSlotOther.body.slot.id), 'El calendario excluye las dirigidas a otros clientes');
+  assert(!availIds.includes(asgSlot1.body.slot.id), 'El calendario excluye las sesiones que ya tiene reservadas');
+  const availSlot = availDay && availDay.slots.find((s) => s.id === asgSlotCarlos.body.slot.id);
+  assert(availSlot && typeof availSlot.capacity === 'number' && typeof availSlot.remaining === 'number',
+    'Las sesiones disponibles exponen su aforo y plazas libres');
+
+  const assignDirected = await req('POST', `/trainer/client/${carlos.id}/sessions`, { slot_id: asgSlotCarlos.body.slot.id }, tToken);
+  assert(assignDirected.status === 201, 'Asignar una dirigida al cliente invitado');
+  const assignOtherDirected = await req('POST', `/trainer/client/${carlos.id}/sessions`, { slot_id: asgSlotOther.body.slot.id }, tToken);
+  assert(assignOtherDirected.status === 403, 'No se puede asignar una dirigida a un cliente no invitado');
+
+  const assignFull1 = await req('POST', `/trainer/client/${carlos.id}/sessions`, { slot_id: asgSlotFull.body.slot.id }, tToken);
+  const assignFull2 = await req('POST', `/trainer/client/${pedro.id}/sessions`, { slot_id: asgSlotFull.body.slot.id }, tToken);
+  assert(assignFull1.status === 201 && assignFull2.status === 409, 'El aforo completo bloquea la asignación (409)');
+
+  // Cancelación desde la ficha: no aplica la antelación del cliente y devuelve
+  // los créditos como reasignación sin caducidad.
+  await req('PUT', '/trainer/settings', { cancel_window_hours: 720 }, tToken);
+  const cancelAsg = await req('POST', `/trainer/client/${carlos.id}/sessions/${assign1.body.booking_id}/cancel`, {}, tToken);
+  await req('PUT', '/trainer/settings', { cancel_window_hours: 6 }, tToken);
+  assert(cancelAsg.status === 200 && cancelAsg.body.refunded === 1,
+    'El entrenador cancela aunque la antelación configurada lo impida al cliente');
+  const carlosWalletAfterCancel = await req('GET', '/me', null, carlosTokenAfterReact);
+  const reasgWallet = carlosWalletAfterCancel.body.wallets.find((w) => w.source === 'reasignacion');
+  assert(reasgWallet && reasgWallet.credits_remaining >= 1 && reasgWallet.expires_at === null,
+    'La cancelación devuelve créditos de reasignación sin caducidad');
+  assert(testDb.prepare('SELECT COUNT(*) AS c FROM booking_credit_spends WHERE booking_id = ?')
+    .get(assign1.body.booking_id).c === 0, 'La reserva cancelada deja de tener créditos asociados');
+  const listAfterCancel = await req('GET', `/trainer/client/${carlos.id}/sessions`, null, tToken);
+  assert(!listAfterCancel.body.sessions.some((s) => s.booking_id === assign1.body.booking_id),
+    'La reserva cancelada desaparece del listado');
+  const recancelAsg = await req('POST', `/trainer/client/${carlos.id}/sessions/${assign1.body.booking_id}/cancel`, {}, tToken);
+  assert(recancelAsg.status === 400, 'No se puede cancelar dos veces la misma reserva');
+
+  // Prioridad de gasto: los créditos de reasignación se consumen antes que un bono.
+  testDb.prepare(
+    `INSERT INTO credit_wallets (user_id, source, label, credits_remaining, expires_at)
+     VALUES (?, 'bono', 'Bono prioridad test', 2, datetime('now', '+30 days'))`
+  ).run(carlos.id);
+  const reasgBefore = (await req('GET', '/me', null, carlosTokenAfterReact)).body.wallets
+    .find((w) => w.source === 'reasignacion').credits_remaining;
+  const assign2 = await req('POST', `/trainer/client/${carlos.id}/sessions`, { slot_id: asgSlot2.body.slot.id }, tToken);
+  const carlosWalletsPriority = (await req('GET', '/me', null, carlosTokenAfterReact)).body.wallets;
+  const reasgAfter = carlosWalletsPriority.find((w) => w.source === 'reasignacion').credits_remaining;
+  const bonoPriority = carlosWalletsPriority.find((w) => w.label === 'Bono prioridad test');
+  assert(assign2.status === 201 && reasgAfter === reasgBefore - 1 && bonoPriority.credits_remaining === 2,
+    'La asignación gasta primero los créditos de reasignación');
+  await req('POST', `/trainer/client/${carlos.id}/sessions/${assign2.body.booking_id}/cancel`, {}, tToken);
+  await req('POST', `/trainer/client/${carlos.id}/sessions/${assignDirected.body.booking_id}/cancel`, {}, tToken);
+  await req('POST', `/trainer/client/${carlos.id}/sessions/${assignFull1.body.booking_id}/cancel`, {}, tToken);
+
+  console.log('\n== ASISTENCIA DEL DÍA: CANCELAR RESERVA Y DEVOLVER CRÉDITOS ==');
+  // Sesión de ayer: garantiza que ya ha comenzado para probar la cancelación
+  // desde la asistencia sin depender de la hora a la que se ejecute la suite.
+  const attDate = dateFromNow(-1);
+  const attSlot = testDb.prepare(
+    `INSERT INTO slots (date, start_time, end_time, capacity, status, credit_cost)
+     VALUES (?, '04:44', '05:44', 4, 'open', 2)`
+  ).run(attDate);
+  const attSlotId = Number(attSlot.lastInsertRowid);
+  const attBookingId = Number(testDb.prepare(
+    "INSERT INTO bookings (slot_id, user_id, status, credit_used) VALUES (?, ?, 'booked', 2)"
+  ).run(attSlotId, carlos.id).lastInsertRowid);
+
+  const attDay = await req('GET', '/trainer/day?date=' + attDate, null, tToken);
+  const attSlotData = (attDay.body.slots || []).find((s) => s.slot_id === attSlotId);
+  const attBookingData = attSlotData && attSlotData.bookings.find((b) => b.booking_id === attBookingId);
+  assert(attSlotData && attSlotData.has_started === true, 'La asistencia del día marca la franja como comenzada');
+  assert(attBookingData && attBookingData.credit_used === 2,
+    `La asistencia expone los créditos usados en la reserva (${attBookingData && attBookingData.credit_used})`);
+
+  const reasgSum = (wallets) => wallets
+    .filter((w) => w.source === 'reasignacion')
+    .reduce((sum, w) => sum + Number(w.credits_remaining || 0), 0);
+  const beforeDayCancel = reasgSum((await req('GET', '/me', null, carlosTokenAfterReact)).body.wallets);
+  const cancelNoAllow = await req('POST', `/trainer/client/${carlos.id}/sessions/${attBookingId}/cancel`, {}, tToken);
+  assert(cancelNoAllow.status === 400, 'Sin allow_started no se cancela una sesión ya comenzada desde la ficha');
+  const cancelFromDay = await req('POST', `/trainer/client/${carlos.id}/sessions/${attBookingId}/cancel`, { allow_started: true }, tToken);
+  assert(cancelFromDay.status === 200 && cancelFromDay.body.refunded === 2,
+    'Cancelar desde asistencia permite una sesión ya comenzada y devuelve sus créditos');
+  const carlosWalletsDayCancel = (await req('GET', '/me', null, carlosTokenAfterReact)).body.wallets;
+  assert(reasgSum(carlosWalletsDayCancel) === beforeDayCancel + 2,
+    'La devolución desde asistencia se suma a los créditos de reasignación');
+  const dayCancelWallet = carlosWalletsDayCancel.find((w) => w.source === 'reasignacion');
+  assert(dayCancelWallet && dayCancelWallet.expires_at === null,
+    'Los créditos devueltos desde asistencia no caducan');
+  const dayAfterCancel = await req('GET', '/trainer/day?date=' + attDate, null, tToken);
+  const attSlotAfter = (dayAfterCancel.body.slots || []).find((s) => s.slot_id === attSlotId);
+  assert(attSlotAfter && !attSlotAfter.bookings.some((b) => b.booking_id === attBookingId),
+    'La reserva cancelada desaparece de la asistencia del día');
+
   console.log('\n== ALERTAS Y AVISOS (notificaciones del cliente) ==');
   const { runClientAlerts } = require('./services/notifications');
 

@@ -625,6 +625,33 @@ input, select, textarea { font-family: inherit; font-size: 15px; }
 .client-pill:hover { border-color: var(--primary); }
 .client-pill.active { border-color: var(--primary); background: var(--primary-soft); }
 
+/* Sesiones del cliente: asignar / cancelar usando sus créditos */
+.assign-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 4px 0 14px; }
+.assign-toolbar { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.assign-list { display: grid; grid-template-columns: 1fr; gap: 10px; }
+.assign-card {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 12px 14px; border: 1.5px solid var(--line); border-radius: 12px; background: #fff;
+}
+.assign-card-main { min-width: 0; flex: 1; }
+.assign-card-date { font-weight: 800; font-size: 14.5px; text-transform: capitalize; }
+.assign-card-time { font-weight: 800; color: var(--primary-dark); font-size: 14px; }
+.assign-card-meta { font-size: 12.5px; color: var(--muted); font-weight: 600; }
+.assign-cal-nav { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.assign-cal-title { font-weight: 800; font-size: 15px; text-transform: capitalize; }
+.assign-calendar { display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px; }
+.assign-calendar .cal-head { text-align: center; font-size: 10.5px; font-weight: 800; color: var(--muted); text-transform: uppercase; }
+.assign-calendar .cal-day {
+  aspect-ratio: auto; min-height: 44px; border-radius: 10px; padding: 4px 2px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
+}
+.assign-calendar .cal-day.has-slots { color: var(--primary-dark); background: var(--primary-soft); cursor: pointer; }
+.assign-calendar .cal-day.has-slots:hover:not(:disabled) { background: var(--primary); color: #fff; }
+.assign-calendar .cal-day:disabled { opacity: .45; }
+.assign-calendar .cal-day.cal-empty { min-height: 0; }
+.cal-num { font-size: 13px; line-height: 1.1; }
+.assign-calendar.is-loading { opacity: .55; pointer-events: none; transition: opacity .12s ease; }
+
 /* Modal */
 .overlay {
   position: fixed; inset: 0; background: rgba(15, 23, 42, .5); z-index: 100;
@@ -1129,4 +1156,7 @@ select { font-size: 16px; }
   .tslot .ts-actions { gap: 8px; }
   .week-nav { flex-wrap: wrap; row-gap: 8px; }
   .week-nav .range { min-width: 0; font-size: 14.5px; }
+  .assign-card { align-items: flex-start; }
+  .assign-card .btn { width: 100%; }
+  .assign-calendar .cal-day { min-height: 38px; }
 }

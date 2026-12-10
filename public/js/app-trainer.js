@@ -345,6 +345,9 @@ async function loadDayList(silent) {
                     statusCtl = `<div class="a-actions">
                       <button class="btn btn-sm btn-accent" data-attend="${b.booking_id}" data-status="attended">Presente</button>
                       <button class="btn btn-sm btn-ghost" data-attend="${b.booking_id}" data-status="no_show">Ausente</button>
+                      <button class="btn btn-sm btn-danger" data-cancel-booking="${b.booking_id}"
+                        data-user="${b.user_id}" data-credits="${b.credit_used}"
+                        data-name="${esc(b.full_name)}">Cancelar reserva</button>
                     </div>`;
                   } else {
                     statusCtl = `<span class="badge ${b.status === 'attended' ? 'badge-ok' : 'badge-err'}">${b.status === 'attended' ? 'Presente' : 'Ausente'}</span>`;
@@ -372,6 +375,9 @@ async function loadDayList(silent) {
     list.querySelectorAll('[data-attend]').forEach((btn) => {
       btn.addEventListener('click', () => markAttendance(Number(btn.dataset.attend), btn.dataset.status));
     });
+    list.querySelectorAll('[data-cancel-booking]').forEach((btn) => {
+      btn.addEventListener('click', () => cancelBookingFromDay(btn));
+    });
     list.querySelectorAll('[data-ficha]').forEach((el) => {
       el.addEventListener('click', () => {
         T.fichaId = Number(el.dataset.ficha);
@@ -388,6 +394,31 @@ async function markAttendance(bookingId, status) {
     toast(status === 'attended' ? 'Marcado como presente' : 'Marcado como ausente');
     loadDayList(true);
   } catch (e) { toast(e.message, 'err'); }
+}
+
+// Cancela la reserva de un usuario desde la asistencia del día. La sesión puede
+// haber comenzado ya y, aun así, se devuelven sus créditos como reasignación.
+async function cancelBookingFromDay(btn) {
+  const bookingId = Number(btn.dataset.cancelBooking);
+  const userId = Number(btn.dataset.user);
+  const credits = Number(btn.dataset.credits) || 0;
+  const name = btn.dataset.name || 'este cliente';
+  const label = credits === 1 ? '1 crédito' : `${credits} créditos`;
+  const ok = await confirmDialog(
+    'Cancelar reserva',
+    `¿Cancelar la reserva de ${name}? Se devolverán ${label} como créditos de reasignación, sin caducidad.`,
+    'Cancelar reserva'
+  );
+  if (!ok) return;
+  btn.disabled = true;
+  try {
+    const res = await API.post(`/trainer/client/${userId}/sessions/${bookingId}/cancel`, { allow_started: true });
+    toast(res.message || 'Reserva cancelada');
+    loadDayList(true);
+  } catch (e) {
+    btn.disabled = false;
+    toast(e.message, 'err');
+  }
 }
 
 // ---------- Plantilla y calendario ----------
@@ -889,6 +920,7 @@ function renderClientDetail(d) {
         <button class="btn btn-sm btn-accent" data-act="assessment">📋 Valoración</button>
         <button class="btn btn-sm btn-accent" data-act="wellness">💚 Wellness</button>
         <button class="btn btn-sm btn-accent" data-act="bono">Asignar bono (${exp})</button>
+        <button class="btn btn-sm btn-accent" data-act="sessions">📅 Asignar sesiones</button>
         <button class="btn btn-sm btn-soft" data-act="pagos">Historial de pagos</button>
         <button class="btn btn-sm btn-soft" data-act="credits">Ajustar créditos</button>
         <button class="btn btn-sm btn-soft" data-act="password">🔑 Cambiar contraseña</button>
@@ -1034,6 +1066,7 @@ function renderClientDetail(d) {
       if (act === 'assessment') openValoracionMenu(c.id);
       if (act === 'wellness') openWellnessViewer(c.id);
       if (act === 'bono') openAssignBono(c.id);
+      if (act === 'sessions') openClientSessions(c.id);
       if (act === 'pagos') openPaymentsModal(c.id);
       if (act === 'credits') openAdjustCredits(c.id);
       if (act === 'password') openClientPasswordModal(c);
@@ -4282,6 +4315,235 @@ function openAdjustCredits(clientId) {
   };
   overlay.querySelector('#cred-add').addEventListener('click', () => apply(1));
   overlay.querySelector('#cred-remove').addEventListener('click', () => apply(-1));
+}
+
+// ---------- Sesiones del cliente: asignar / cancelar usando sus créditos ----------
+function clientNameFor(clientId) {
+  if (T.ficha && T.ficha.client && T.ficha.client.id === clientId) return T.ficha.client.full_name;
+  const c = T.clients.find((x) => x.id === clientId);
+  return c ? c.full_name : 'este cliente';
+}
+
+function openClientSessions(clientId) {
+  const name = clientNameFor(clientId);
+  const overlay = showModal(`
+    <h3>Sesiones de ${esc(name)}</h3>
+    <div class="assign-head">
+      <div class="small muted">Créditos disponibles: <b id="assign-balance">—</b></div>
+      <button class="btn btn-sm btn-primary" id="assign-new">＋ Asignar sesión</button>
+    </div>
+    <div id="assign-body"><p class="muted">Cargando…</p></div>`);
+  overlay.querySelector('.modal').classList.add('modal-xl');
+  const body = overlay.querySelector('#assign-body');
+  let dirty = false;
+
+  const closeAndRefresh = () => {
+    overlay.remove();
+    if (dirty) { dirty = false; openClient(clientId); }
+  };
+  // showModal ya cierra con la X y con el fondo; añadimos el refresco de la ficha.
+  overlay.querySelector('.modal-close').addEventListener('click', closeAndRefresh);
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) closeAndRefresh(); });
+
+  const time = (t) => String(t || '').slice(0, 5);
+  const setBalance = (n) => {
+    const el = overlay.querySelector('#assign-balance');
+    if (el) el.textContent = `${Number(n) || 0} crédito${Number(n) === 1 ? '' : 's'}`;
+  };
+  const monthLabel = (ym) => {
+    const [y, m] = ym.split('-').map(Number);
+    return new Date(y, m - 1, 1).toLocaleDateString('es-ES', { month: 'long', year: 'numeric' });
+  };
+  const addMonths = (ym, n) => {
+    const [y, m] = ym.split('-').map(Number);
+    const d = new Date(y, m - 1 + n, 1);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  };
+  const minMonth = Dates.todayStr().slice(0, 7);
+  const maxMonth = addMonths(minMonth, 6);
+  let currentMonth = minMonth;
+  let availableDays = new Map();
+  // Caché por mes para que cambiar de mes sea instantáneo y no parpadee.
+  const monthCache = new Map();
+
+  // Lista de reservas futuras del cliente, de la más cercana a la más lejana.
+  const showReserved = async () => {
+    body.innerHTML = '<p class="muted">Cargando reservas…</p>';
+    try {
+      const d = await API.get(`/trainer/client/${clientId}/sessions`);
+      setBalance(d.credits ? d.credits.balance : 0);
+      const list = d.sessions || [];
+      body.innerHTML = list.length
+        ? `<div class="assign-list">${list.map((s) => `
+            <div class="assign-card">
+              <div class="assign-card-main">
+                <div class="assign-card-date">${esc(Dates.fmtDate(s.date))}</div>
+                <div class="assign-card-time">${esc(time(s.start_time))} – ${esc(time(s.end_time))}</div>
+                <div class="assign-card-meta">${s.theme ? esc(s.theme) + ' · ' : ''}${s.kind === 'dirigida' ? 'Dirigida · ' : ''}${s.credit_used} crédito${s.credit_used === 1 ? '' : 's'}</div>
+              </div>
+              <button class="btn btn-sm btn-danger" data-cancel-booking="${s.booking_id}" data-credits="${s.credit_used}">Cancelar</button>
+            </div>`).join('')}</div>`
+        : '<p class="empty-note">No tiene sesiones futuras reservadas.</p>';
+
+      body.querySelectorAll('[data-cancel-booking]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const credits = Number(btn.dataset.credits) || 0;
+          const label = credits === 1 ? '1 crédito' : `${credits} créditos`;
+          const ok = await confirmDialog(
+            'Cancelar reserva',
+            `¿Cancelar esta sesión? Se devolverán ${label} a ${name} como créditos de reasignación, sin caducidad.`,
+            'Cancelar reserva'
+          );
+          if (!ok) return;
+          try {
+            const res = await API.post(`/trainer/client/${clientId}/sessions/${Number(btn.dataset.cancelBooking)}/cancel`, {});
+            toast(res.message || 'Reserva cancelada');
+            dirty = true;
+            monthCache.clear();
+            await showReserved();
+          } catch (e) { toast(e.message, 'err'); }
+        });
+      });
+    } catch (e) {
+      body.innerHTML = `<p class="empty-note">${esc(e.message)}</p>`;
+    }
+  };
+
+  // Calendario mensual: solo se habilitan los días con sesiones asignables.
+  const renderCalendar = (data) => {
+    availableDays = new Map((data.days || []).map((d) => [d.date, d.slots]));
+    const [y, m] = currentMonth.split('-').map(Number);
+    const daysInMonth = new Date(y, m, 0).getDate();
+    const firstDow = (new Date(y, m - 1, 1).getDay() + 6) % 7; // lunes = 0
+    const today = data.today || Dates.todayStr();
+    const pad = (n) => String(n).padStart(2, '0');
+
+    let cells = '';
+    for (let i = 0; i < firstDow; i++) cells += '<div class="cal-day cal-empty"></div>';
+    for (let day = 1; day <= daysInMonth; day++) {
+      const ds = `${y}-${pad(m)}-${pad(day)}`;
+      const slots = availableDays.get(ds) || [];
+      const disabled = !slots.length || ds < today;
+      cells += `<button type="button" class="cal-day${slots.length ? ' has-slots' : ''}${ds === today ? ' is-today' : ''}"
+        ${disabled ? 'disabled' : ''} data-day="${ds}">
+        <span class="cal-num">${day}</span>
+      </button>`;
+    }
+
+    body.innerHTML = `
+      <div class="assign-toolbar">
+        <button class="btn btn-sm btn-ghost" id="cal-back">← Reservas del cliente</button>
+      </div>
+      <div class="assign-cal-nav">
+        <button class="btn btn-sm btn-ghost" id="cal-prev" ${currentMonth <= minMonth ? 'disabled' : ''}>←</button>
+        <div class="assign-cal-title">${esc(monthLabel(currentMonth))}</div>
+        <button class="btn btn-sm btn-ghost" id="cal-next" ${currentMonth >= maxMonth ? 'disabled' : ''}>→</button>
+      </div>
+      <div class="assign-calendar">
+        ${['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'].map((d) => `<div class="cal-head">${d}</div>`).join('')}
+        ${cells}
+      </div>
+      <p class="small muted" style="margin-top:10px;">Los días resaltados tienen sesiones disponibles con aforo.</p>`;
+
+    body.querySelector('#cal-back').addEventListener('click', showReserved);
+    body.querySelector('#cal-prev').addEventListener('click', () => loadCalendar(addMonths(currentMonth, -1)));
+    body.querySelector('#cal-next').addEventListener('click', () => loadCalendar(addMonths(currentMonth, 1)));
+    body.querySelectorAll('[data-day]').forEach((btn) => {
+      if (btn.disabled) return;
+      btn.addEventListener('click', () => renderDay(btn.dataset.day));
+    });
+  };
+
+  const fetchMonth = (month) =>
+    API.get(`/trainer/client/${clientId}/available?month=${month}`);
+
+  // Precarga silenciosa de los meses adyacentes para que la navegación no espere.
+  const prefetchMonth = (month) => {
+    if (month < minMonth || month > maxMonth || monthCache.has(month)) return;
+    fetchMonth(month)
+      .then((data) => { if (!monthCache.has(month)) monthCache.set(month, data); })
+      .catch(() => {});
+  };
+
+  const loadCalendar = async (month) => {
+    currentMonth = month;
+    // Si el mes ya está en caché se pinta al instante, sin limpiar el contenido.
+    if (monthCache.has(month)) {
+      renderCalendar(monthCache.get(month));
+      prefetchMonth(addMonths(month, -1));
+      prefetchMonth(addMonths(month, 1));
+      return;
+    }
+
+    // Sin caché: se mantiene el calendario visible y solo se atenúa mientras
+    // llega la respuesta (evita el parpadeo de "Cargando…" entre meses).
+    const currentCal = body.querySelector('.assign-calendar');
+    if (currentCal) {
+      currentCal.classList.add('is-loading');
+      const title = body.querySelector('.assign-cal-title');
+      if (title) title.textContent = monthLabel(month);
+    } else {
+      body.innerHTML = '<p class="muted">Cargando calendario…</p>';
+    }
+    try {
+      const data = await fetchMonth(month);
+      monthCache.set(month, data);
+      // Si el usuario ya pidió otro mes, descartamos esta respuesta.
+      if (currentMonth !== month) return;
+      renderCalendar(data);
+      prefetchMonth(addMonths(month, -1));
+      prefetchMonth(addMonths(month, 1));
+    } catch (e) {
+      if (currentMonth === month) body.innerHTML = `<p class="empty-note">${esc(e.message)}</p>`;
+    }
+  };
+
+  const renderDay = (date) => {
+    const slots = availableDays.get(date) || [];
+    body.innerHTML = `
+      <div class="assign-toolbar">
+        <button class="btn btn-sm btn-ghost" id="day-back">← Volver al calendario</button>
+      </div>
+      <h3 style="font-size:15px;margin:4px 0 12px;text-transform:capitalize;">${esc(Dates.fmtDate(date))}</h3>
+      ${slots.length
+        ? `<div class="assign-list">${slots.map((s) => {
+            const cost = Number(s.credit_cost) || 1;
+            return `<div class="assign-card">
+              <div class="assign-card-main">
+                <div class="assign-card-time">${esc(time(s.start_time))} – ${esc(time(s.end_time))}</div>
+                <div class="assign-card-meta">${s.theme ? esc(s.theme) + ' · ' : ''}${s.kind === 'dirigida' ? 'Dirigida · ' : ''}${s.remaining}/${s.capacity} plazas · ${cost} crédito${cost === 1 ? '' : 's'}</div>
+              </div>
+              <button class="btn btn-sm btn-primary" data-assign-slot="${s.id}" data-cost="${cost}">Asignar</button>
+            </div>`;
+          }).join('')}</div>`
+        : '<p class="empty-note">No hay sesiones disponibles este día.</p>'}
+      <div class="modal-actions"><button class="btn btn-ghost" id="day-cancel">Volver a reservas</button></div>`;
+
+    body.querySelector('#day-back').addEventListener('click', () => loadCalendar(currentMonth));
+    body.querySelector('#day-cancel').addEventListener('click', showReserved);
+    body.querySelectorAll('[data-assign-slot]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const cost = Number(btn.dataset.cost) || 1;
+        const label = cost === 1 ? '1 crédito' : `${cost} créditos`;
+        const ok = await confirmDialog(
+          'Asignar sesión',
+          `¿Asignar esta sesión a ${name}? Se descontarán ${label} de su saldo.`,
+          'Asignar'
+        );
+        if (!ok) return;
+        try {
+          const res = await API.post(`/trainer/client/${clientId}/sessions`, { slot_id: Number(btn.dataset.assignSlot) });
+          toast(res.message || 'Sesión asignada');
+          dirty = true;
+          monthCache.clear();
+          await showReserved();
+        } catch (e) { toast(e.message, 'err'); }
+      });
+    });
+  };
+
+  overlay.querySelector('#assign-new').addEventListener('click', () => loadCalendar(currentMonth));
+  showReserved();
 }
 
 // ---------- Historial de pagos del cliente ----------

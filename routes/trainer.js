@@ -1,9 +1,9 @@
 'use strict';
 
 const express = require('express');
-const { db, toDateStr, slotStartDateTime, startOfWeek, addDays, addMinutes, createSlot, applyTemplate, getSetting } = require('../db/db');
+const { db, toDateStr, slotStartDateTime, startOfWeek, addDays, addMinutes, createSlot, applyTemplate, getSetting, ensureWeekSlots } = require('../db/db');
 const { requireAuth, requireTrainer } = require('../middleware/auth');
-const { ApiError, assignPackage, adjustCredits, cancelSlot, deactivateClient, deleteClientPermanently, lazyExpireUserCredits, getWallets, getSettings, updateSettings, getSessionCost } = require('../services/business');
+const { ApiError, assignPackage, adjustCredits, createBooking, cancelBookingAsTrainer, cancelSlot, deactivateClient, deleteClientPermanently, lazyExpireUserCredits, getWallets, getSettings, updateSettings, getSessionCost } = require('../services/business');
 const { generateCompositionReport, generateAssessmentReport } = require('../services/reports');
 const { scoreAssessment } = require('../services/scoring');
 const { notify } = require('../services/notifications');
@@ -51,7 +51,7 @@ router.get('/day', (req, res, next) => {
     const slots = db.prepare('SELECT * FROM slots WHERE date = ? ORDER BY start_time').all(date);
     const result = slots.map((s) => {
       const bookings = db.prepare(
-        `SELECT b.id AS booking_id, b.status, b.created_at, u.id AS user_id, u.full_name, u.avatar_photo,
+        `SELECT b.id AS booking_id, b.status, b.credit_used, b.created_at, u.id AS user_id, u.full_name, u.avatar_photo,
                 u.active_injuries, u.notes
          FROM bookings b JOIN users u ON u.id = b.user_id
          WHERE b.slot_id = ? AND b.status != 'cancelled' ORDER BY b.created_at ASC`
@@ -90,6 +90,7 @@ router.get('/day', (req, res, next) => {
           active_injuries: b.active_injuries,
           notes: b.notes,
           status: b.status,
+          credit_used: Number(b.credit_used) || 0,
         })),
       };
     });
@@ -539,6 +540,166 @@ router.get('/client/:id', (req, res, next) => {
       recent_logs: recentLogs,
       next_booking: nextBooking,
       today_bookings: activeBooking,
+    });
+  } catch (e) { next(e); }
+});
+
+// ---------- Sesiones del cliente: listar, asignar y cancelar con créditos ----------
+
+function getClientOrThrow(id) {
+  const client = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'client'").get(Number(id));
+  if (!client) throw new ApiError(404, 'Cliente no encontrado');
+  return client;
+}
+
+// Una sesión dirigida solo es accesible para los clientes de su lista.
+function sessionTargetsClient(raw, clientId) {
+  if (!raw) return false;
+  try {
+    const ids = JSON.parse(raw);
+    return Array.isArray(ids) && ids.map(Number).includes(Number(clientId));
+  } catch {
+    return false;
+  }
+}
+
+// Reservas futuras activas del cliente, de la más cercana a la más lejana.
+router.get('/client/:id/sessions', (req, res, next) => {
+  try {
+    const client = getClientOrThrow(req.params.id);
+    lazyExpireUserCredits(client.id);
+    const rows = db.prepare(
+      `SELECT b.id AS booking_id, b.credit_used, b.created_at,
+              s.id AS slot_id, s.date, s.start_time, s.end_time, s.capacity,
+              s.credit_cost, s.theme, s.kind, s.status AS slot_status,
+              (SELECT COUNT(*) FROM bookings x WHERE x.slot_id = s.id AND x.status = 'booked') AS booked
+       FROM bookings b JOIN slots s ON s.id = b.slot_id
+       WHERE b.user_id = ? AND b.status = 'booked' AND s.date >= date('now','localtime')
+       ORDER BY s.date ASC, s.start_time ASC`
+    ).all(client.id);
+    const now = Date.now();
+    const sessions = rows
+      .filter((r) => slotStartDateTime({ date: r.date, start_time: r.start_time }).getTime() > now)
+      .map((r) => ({
+        booking_id: r.booking_id,
+        slot_id: r.slot_id,
+        date: r.date,
+        start_time: r.start_time,
+        end_time: r.end_time,
+        theme: r.theme || null,
+        kind: r.kind || 'normal',
+        capacity: Number(r.capacity),
+        booked: Number(r.booked) || 0,
+        credit_used: Number(r.credit_used) || 0,
+      }));
+    const fresh = db.prepare('SELECT credits_balance, credits_expires_at FROM users WHERE id = ?').get(client.id);
+    res.json({
+      sessions,
+      credits: { balance: Number(fresh.credits_balance) || 0, expires_at: fresh.credits_expires_at || null },
+    });
+  } catch (e) { next(e); }
+});
+
+// Calendario mensual con los días y sesiones que el cliente puede reservar.
+// Solo incluye sesiones futuras con aforo, excluye las que ya tiene reservadas
+// y filtra las dirigidas que no van dirigidas a él.
+router.get('/client/:id/available', (req, res, next) => {
+  try {
+    const client = getClientOrThrow(req.params.id);
+    const todayMonth = toDateStr(new Date()).slice(0, 7);
+    const month = req.query.month || todayMonth;
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new ApiError(400, 'Mes inválido (YYYY-MM)');
+
+    const [year, monthNumber] = month.split('-').map(Number);
+    const monthStart = new Date(year, monthNumber - 1, 1);
+    const monthEnd = new Date(year, monthNumber, 0);
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const minMonth = new Date(today.getFullYear(), today.getMonth(), 1);
+    const maxMonth = new Date(today.getFullYear(), today.getMonth() + 6, 1);
+    if (monthStart < minMonth || monthStart > maxMonth) {
+      throw new ApiError(400, 'Mes fuera del rango permitido');
+    }
+
+    const first = monthStart < today ? today : monthStart;
+    if (monthEnd.getTime() >= first.getTime()) {
+      for (let ws = startOfWeek(first); ws.getTime() <= monthEnd.getTime(); ws = addDays(ws, 7)) {
+        ensureWeekSlots(ws);
+      }
+    }
+
+    const rows = db.prepare(
+      `SELECT s.*,
+              (SELECT COUNT(*) FROM bookings b WHERE b.slot_id = s.id AND b.status = 'booked') AS booked
+       FROM slots s WHERE s.date >= ? AND s.date <= ?
+       ORDER BY s.date ASC, s.start_time ASC`
+    ).all(toDateStr(first), toDateStr(monthEnd));
+
+    const mine = new Set(
+      db.prepare("SELECT slot_id FROM bookings WHERE user_id = ? AND status = 'booked'").all(client.id)
+        .map((r) => Number(r.slot_id))
+    );
+    const nowMs = Date.now();
+    const days = new Map();
+    for (const s of rows) {
+      if (s.status === 'cancelled') continue;
+      if ((s.kind || 'normal') === 'dirigida' && !sessionTargetsClient(s.targeted_to, client.id)) continue;
+      if (mine.has(Number(s.id))) continue;
+      if (slotStartDateTime(s).getTime() <= nowMs) continue;
+      const booked = Number(s.booked) || 0;
+      if (booked >= Number(s.capacity)) continue;
+      if (!days.has(s.date)) days.set(s.date, []);
+      days.get(s.date).push({
+        id: s.id,
+        date: s.date,
+        start_time: s.start_time,
+        end_time: s.end_time,
+        capacity: Number(s.capacity),
+        booked,
+        remaining: Math.max(0, Number(s.capacity) - booked),
+        credit_cost: s.credit_cost || getSessionCost(),
+        theme: s.theme || null,
+        kind: s.kind || 'normal',
+      });
+    }
+
+    res.json({
+      month,
+      today: toDateStr(new Date()),
+      days: Array.from(days, ([date, slots]) => ({ date, slots })),
+    });
+  } catch (e) { next(e); }
+});
+
+// Asignar una sesión al cliente: descuenta crédito(s) como si reservara él
+// mismo, gastando primero los créditos de reasignación si los tuviera.
+router.post('/client/:id/sessions', (req, res, next) => {
+  try {
+    const client = getClientOrThrow(req.params.id);
+    if (client.is_active === 0) throw new ApiError(400, 'El cliente está dado de baja');
+    const slotId = Number(req.body && req.body.slot_id);
+    if (!slotId) throw new ApiError(400, 'slot_id requerido');
+    const bookingId = createBooking(slotId, client.id, { preferReassignment: true, asTrainer: true });
+    const slot = db.prepare('SELECT credit_cost FROM slots WHERE id = ?').get(slotId);
+    const cost = slot ? (slot.credit_cost || 1) : 1;
+    res.status(201).json({
+      booking_id: bookingId,
+      credits_used: cost,
+      message: `Sesión asignada. Se ha${cost === 1 ? '' : 'n'} descontado ${cost} crédito${cost === 1 ? '' : 's'}.`,
+    });
+  } catch (e) { next(e); }
+});
+
+// Cancelar una reserva concreta del cliente y devolver los créditos como
+// reasignación (sin caducidad), sin aplicar la antelación mínima del cliente.
+router.post('/client/:id/sessions/:bookingId/cancel', (req, res, next) => {
+  try {
+    const client = getClientOrThrow(req.params.id);
+    const allowStarted = !!(req.body && req.body.allow_started);
+    const result = cancelBookingAsTrainer(Number(req.params.bookingId), client.id, { allowStarted });
+    res.json({
+      message: `Reserva cancelada. Se devolvieron ${result.refunded} crédito(s) de reasignación sin caducidad.`,
+      ...result,
     });
   } catch (e) { next(e); }
 });

@@ -2,7 +2,7 @@
 
 const { db, slotStartDateTime } = require('../db/db');
 const { broadcast, broadcastToUser } = require('./events');
-const { notifyAdminsNewBooking } = require('./notifications');
+const { notifyAdminsNewBooking, notify } = require('./notifications');
 const mailer = require('./mailer');
 
 // Antelación mínima (horas) para que el cliente pueda cancelar y recuperar el
@@ -141,12 +141,18 @@ function sweepExpiredWallets() {
 }
 
 // Consume `need` créditos registrando qué carteras los respaldan, en orden FIFO
-// (caducidad más próxima primero; créditos sin caducidad al final). Devuelve el
-// reparto [{ wallet_id, amount }]. Requiere una transacción abierta.
-function _consumeCreditPools(userId, need) {
+// (caducidad más próxima primero; créditos sin caducidad al final). Si
+// `preferReassignment` es true, los créditos de reasignación (sin caducidad y
+// reservados a reasignar una sesión) se gastan antes que cualquier bono.
+// Devuelve el reparto [{ wallet_id, amount }]. Requiere una transacción abierta.
+function _consumeCreditPools(userId, need, opts = {}) {
+  const order = opts.preferReassignment
+    ? `CASE WHEN source = 'reasignacion' THEN 0 WHEN expires_at IS NULL THEN 2 ELSE 1 END ASC,
+       expires_at ASC, id ASC`
+    : '(expires_at IS NULL) ASC, expires_at ASC, id ASC';
   const pools = db.prepare(`
     SELECT * FROM credit_wallets WHERE user_id = ? AND credits_remaining > 0
-    ORDER BY (expires_at IS NULL) ASC, expires_at ASC, id ASC
+    ORDER BY ${order}
   `).all(userId);
   const spend = [];
   let remaining = need;
@@ -158,6 +164,30 @@ function _consumeCreditPools(userId, need) {
     remaining -= take;
   }
   return spend;
+}
+
+// Añade créditos de reasignación (sin caducidad) a la cartera del cliente. Se
+// usan cuando el entrenador cancela una reserva para reasignarla y tienen
+// prioridad de gasto en las asignaciones que hace el propio entrenador.
+// Requiere una transacción abierta.
+function _grantReassignmentCredits(userId, amount, reason) {
+  const credits = Number(amount) || 0;
+  if (credits <= 0) return 0;
+  const existing = db.prepare(
+    "SELECT * FROM credit_wallets WHERE user_id = ? AND source = 'reasignacion' ORDER BY id DESC LIMIT 1"
+  ).get(userId);
+  if (existing) {
+    db.prepare('UPDATE credit_wallets SET credits_remaining = credits_remaining + ? WHERE id = ?')
+      .run(credits, existing.id);
+  } else {
+    db.prepare(
+      `INSERT INTO credit_wallets (user_id, source, bono_plan_id, label, credits_remaining, expires_at)
+       VALUES (?, 'reasignacion', NULL, 'Créditos de reasignación (sin caducidad)', ?, NULL)`
+    ).run(userId, credits);
+  }
+  db.prepare('INSERT INTO credit_transactions (user_id, amount, reason) VALUES (?,?,?)')
+    .run(userId, credits, reason || 'Créditos de reasignación');
+  return credits;
 }
 
 // Devuelve a su cartera los créditos gastados en una reserva, SOLO si esa
@@ -215,7 +245,9 @@ function assignPackage(userId, bonoId, paymentMethod) {
 }
 
 // Reserva con control de aforo estricto + consumo de crédito (transacción atómica).
-function createBooking(slotId, userId) {
+// opts.preferReassignment: gastar primero los créditos de reasignación.
+// opts.asTrainer: la reserva la crea el entrenador desde la ficha del cliente.
+function createBooking(slotId, userId, opts = {}) {
   db.exec('BEGIN IMMEDIATE');
   try {
     const slot = db.prepare('SELECT * FROM slots WHERE id = ?').get(slotId);
@@ -252,14 +284,17 @@ function createBooking(slotId, userId) {
     }
 
     const cost = slot.credit_cost || 1;
-    if (Number(user.credits_balance) < cost) {
-      throw new ApiError(400, `No tienes créditos suficientes (esta clase cuesta ${cost} ${cost === 1 ? 'crédito' : 'créditos'}). Renueva tu cuota.`);
-    }
+    const costLabel = `${cost} ${cost === 1 ? 'crédito' : 'créditos'}`;
+    const noCreditsMsg = opts.asTrainer
+      ? `El cliente no tiene créditos suficientes (esta clase cuesta ${costLabel}).`
+      : `No tienes créditos suficientes (esta clase cuesta ${costLabel}). Renueva tu cuota.`;
+    if (Number(user.credits_balance) < cost) throw new ApiError(400, noCreditsMsg);
 
     // Gasto FIFO por cartera: primero los créditos del bono que caduca antes.
-    const spend = _consumeCreditPools(userId, cost);
+    // En las asignaciones del entrenador, antes que nada los de reasignación.
+    const spend = _consumeCreditPools(userId, cost, { preferReassignment: !!opts.preferReassignment });
     if (spend.reduce((s, x) => s + x.amount, 0) < cost) {
-      throw new ApiError(400, 'No tienes créditos suficientes. Renueva tu cuota.');
+      throw new ApiError(400, opts.asTrainer ? 'El cliente no tiene créditos suficientes.' : 'No tienes créditos suficientes. Renueva tu cuota.');
     }
 
     let bookingId;
@@ -276,7 +311,7 @@ function createBooking(slotId, userId) {
     for (const s of spend) insSpend.run(bookingId, s.wallet_id, s.amount);
 
     db.prepare('INSERT INTO credit_transactions (user_id, amount, reason) VALUES (?,?,?)')
-      .run(userId, -cost, `Reserva ${slot.date} ${slot.start_time}`);
+      .run(userId, -cost, `Reserva ${slot.date} ${slot.start_time}${opts.asTrainer ? ' (asignada por el entrenador)' : ''}`);
 
     recomputeUserCredits(userId);
     db.exec('COMMIT');
@@ -345,6 +380,54 @@ function cancelBooking(bookingId, userId) {
     broadcast('session.updated', { slot_id: b.slot_id, reason: 'cancellation' });
     broadcastToUser(userId, 'credits.updated', { user_id: userId, reason: 'refund' });
     return { refunded, skipped: b.credit_used - refunded };
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+}
+
+// Cancelar una reserva concreta desde la ficha del cliente (panel del entrenador).
+// No aplica la antelación mínima: el entrenador puede reasignar la sesión. Los
+// créditos usados se devuelven SIEMPRE como créditos de reasignación sin
+// caducidad, aunque el bono original ya hubiera caducado.
+// Con `allowStarted` se permite cancelar desde la asistencia del día aunque la
+// sesión ya haya comenzado (la devolución es idéntica).
+function cancelBookingAsTrainer(bookingId, clientId, opts = {}) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const client = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'client'").get(clientId);
+    if (!client) throw new ApiError(404, 'Cliente no encontrado');
+
+    const b = db.prepare(
+      `SELECT b.*, s.date, s.start_time FROM bookings b
+       JOIN slots s ON s.id = b.slot_id WHERE b.id = ? AND b.user_id = ?`
+    ).get(bookingId, clientId);
+    if (!b) throw new ApiError(404, 'Reserva no encontrada');
+    if (b.status !== 'booked') throw new ApiError(400, 'La reserva ya no está activa');
+
+    const start = slotStartDateTime({ date: b.date, start_time: b.start_time });
+    if (!opts.allowStarted && start.getTime() <= Date.now()) {
+      throw new ApiError(400, 'La sesión ya ha comenzado');
+    }
+
+    const credits = Number(b.credit_used) || 0;
+    db.prepare("UPDATE bookings SET status = 'cancelled' WHERE id = ?").run(bookingId);
+    // El reparto original deja de respaldar la reserva: la devolución se hace
+    // íntegra en una cartera de reasignación, sin caducidad.
+    db.prepare('DELETE FROM booking_credit_spends WHERE booking_id = ?').run(bookingId);
+    _grantReassignmentCredits(clientId, credits, `Reasignación por cancelación ${b.date} ${b.start_time}`);
+    const fresh = recomputeUserCredits(clientId);
+
+    db.exec('COMMIT');
+    broadcast('session.updated', { slot_id: b.slot_id, reason: 'trainer_cancellation' });
+    broadcastToUser(clientId, 'credits.updated', { user_id: clientId, reason: 'reassignment' });
+    Promise.resolve(notify(
+      clientId,
+      'Reserva cancelada por el entrenador',
+      `Se ha cancelado tu reserva del ${b.date} a las ${b.start_time}. Se te han devuelto ${credits} crédito(s) de reasignación sin caducidad.`,
+      'info'
+    )).catch(() => {});
+    return { refunded: credits, credits_balance: fresh.credits_balance };
   } catch (e) {
     db.exec('ROLLBACK');
     throw e;
@@ -510,4 +593,4 @@ function deleteClientPermanently(userId) {
   }
 }
 
-module.exports = { ApiError, lazyExpireUserCredits, sweepExpiredWallets, getWallets, getSettings, getSessionCost, getCancelWindowHours, getCancelWindowMs, updateSettings, assignPackage, adjustCredits, createBooking, cancelBooking, cancelSlot, deactivateClient, deleteClientPermanently };
+module.exports = { ApiError, lazyExpireUserCredits, sweepExpiredWallets, getWallets, getSettings, getSessionCost, getCancelWindowHours, getCancelWindowMs, updateSettings, assignPackage, adjustCredits, createBooking, cancelBooking, cancelBookingAsTrainer, cancelSlot, deactivateClient, deleteClientPermanently };
